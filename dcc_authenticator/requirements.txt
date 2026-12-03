@@ -1,0 +1,14 @@
+# Core dependencies only (PySide6-Essentials, not full PySide6)
+PySide6-Essentials
+pystray
+pillow
+pyotp
+cryptography
+numpy
+# OpenCV: headless is enough (QR decode + camera capture, no cv2 GUI)
+opencv-python; sys_platform == "win32"
+opencv-python-headless; sys_platform != "win32"
+# OS keychain for the vault master key on macOS/Linux
+keyring; sys_platform != "win32"
+# Windows-only: Windows Hello / UserConsentVerifier bindings
+winsdk; sys_platform == "win32"

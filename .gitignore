@@ -1,0 +1,5 @@
+/build
+/dist
+/dcc_authenticator/__pycache__
+__pycache__/
+/query
