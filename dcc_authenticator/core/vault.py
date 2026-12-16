@@ -13,6 +13,7 @@ import json
 import os
 import hashlib
 import secrets
+import threading
 import time
 
 from .crypto import APP_DIR, VAULT_PATH, encrypt_text, decrypt_text, migrate_legacy_dir
@@ -46,6 +47,9 @@ class Vault:
         self.pin_salt = None
         self.pin_hash = None
         self._unlocked = False
+        self._seq_lock = threading.Lock()
+        self._save_lock = threading.Lock()
+        self._save_seq = 0
         self._load_pin()
         self._load_settings()
 
@@ -126,13 +130,43 @@ class Vault:
         if not self._unlocked:
             return
         ensure_dir()
-        payload = json.dumps({
-            "entries": self.entries,
-            "settings": self.settings,
-        }).encode("utf-8")
-        with open(VAULT_PATH, "w", encoding="ascii") as f:
-            f.write(encrypt_text(payload.decode("utf-8")))
-        self.save_settings()
+        with self._save_lock:
+            with self._seq_lock:
+                self._save_seq += 1
+            payload = json.dumps({
+                "entries": self.entries,
+                "settings": self.settings,
+            })
+            with open(VAULT_PATH, "w", encoding="ascii") as f:
+                f.write(encrypt_text(payload))
+            self.save_settings()
+
+    def save_entries_async(self):
+        """Serialize current entries immediately and encrypt/write VAULT_PATH off the UI thread."""
+        if not self._unlocked:
+            return
+        ensure_dir()
+        with self._seq_lock:
+            self._save_seq += 1
+            seq = self._save_seq
+            payload = json.dumps({
+                "entries": list(self.entries),
+                "settings": dict(self.settings),
+            })
+
+        def _worker():
+            try:
+                with self._save_lock:
+                    with self._seq_lock:
+                        if seq < self._save_seq or not self._unlocked:
+                            return
+                    blob = encrypt_text(payload)
+                    with open(VAULT_PATH, "w", encoding="ascii") as f:
+                        f.write(blob)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # ---------- PIN ----------
     def has_pin(self) -> bool:

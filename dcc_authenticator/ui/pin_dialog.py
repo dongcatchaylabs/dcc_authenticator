@@ -30,7 +30,8 @@ class _ClickableCode(QLabel):
 
 class PinDialog(QDialog):
     def __init__(self, entry: dict, parent=None):
-        super().__init__(parent)
+        super().__init__(None)
+        self._owner = parent
         self.entry = entry
         self._drag_offset: QPoint | None = None
         self._code = ""
@@ -276,7 +277,7 @@ class PinDialog(QDialog):
 
     def _copy(self):
         # route through the main window so Hello/PIN auth is enforced
-        win = self.parent()
+        win = self._owner
         if hasattr(win, "request_copy"):
             win.request_copy(
                 self.entry, on_done=lambda ok: ok and self.flash_copied())

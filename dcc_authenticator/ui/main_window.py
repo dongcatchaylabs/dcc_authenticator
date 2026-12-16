@@ -5,13 +5,14 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QFrame, QMessageBox, QInputDialog, QDialog,
     QSpinBox, QLineEdit, QTextEdit, QFileDialog, QApplication,
-    QSizePolicy, QMenu, QToolButton, QTabWidget,
+    QSizePolicy, QMenu, QToolButton, QTabWidget, QGraphicsDropShadowEffect,
 )
 from PySide6.QtCore import (
-    Qt, Signal, QTimer, QPoint, QSize, QMimeData, QRectF, QEvent,
+    Qt, Signal, QTimer, QPoint, QSize, QRectF, QEvent,
+    QPropertyAnimation, QEasingCurve,
 )
 from PySide6.QtGui import (
-    QFont, QCursor, QShortcut, QKeySequence, QDrag, QPainter, QColor,
+    QFont, QCursor, QShortcut, QKeySequence, QPainter, QColor,
     QAction, QIcon,
 )
 
@@ -33,7 +34,6 @@ from .icons import (
 )
 
 ROW_H = {"comfortable": 68, "compact": 56}
-_DRAG_MIME = "application/x-dcc-entry-id"
 
 
 class SectionLabel(QLabel):
@@ -168,6 +168,7 @@ class EntryRow(QFrame):
         self.entry = entry
         self._selected = False
         self._drag_start: QPoint | None = None
+        self._dragging = False
         self._copy_reset_timer = QTimer(self)
         self._copy_reset_timer.setSingleShot(True)
         self._copy_reset_timer.timeout.connect(self._reset_copy_btn)
@@ -301,6 +302,17 @@ class EntryRow(QFrame):
         lay.addLayout(right)
 
         self._last_code = None
+        self.shortcut_badge = QLabel(self)
+        self.shortcut_badge.setObjectName("shortcut_badge")
+        self.shortcut_badge.setFixedSize(20, 20)
+        self.shortcut_badge.setAlignment(Qt.AlignCenter)
+        self.shortcut_badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.shortcut_badge.setStyleSheet(
+            f"background:{t['accent']}; color:{t['accent_fg']};"
+            f" border:1.5px solid {t['bg_surface']}; border-radius:10px;"
+            " font-size:11px; font-weight:700;")
+        self.shortcut_badge.hide()
+        self._position_shortcut_badge()
         self.refresh()
         QTimer.singleShot(0, self._elide_labels)
 
@@ -324,6 +336,18 @@ class EntryRow(QFrame):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._elide_labels()
+        self._position_shortcut_badge()
+
+    def _position_shortcut_badge(self):
+        self.shortcut_badge.move(6, max(4, (self.height() - 36) // 2 - 6))
+
+    def set_shortcut_index(self, num: int | None):
+        if num is not None and 1 <= num <= 9:
+            self.shortcut_badge.setText(str(num))
+            self.shortcut_badge.show()
+            self.shortcut_badge.raise_()
+        else:
+            self.shortcut_badge.hide()
 
     def _elide_labels(self):
         for lbl, text in (
@@ -383,27 +407,41 @@ class EntryRow(QFrame):
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             self.selected.emit(self.entry["id"])
+            self._dragging = False
             w = self.childAt(e.position().toPoint())
             if w is None or isinstance(w, (QLabel, QFrame)):
                 self._drag_start = e.position().toPoint()
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
-        if (self._drag_start is not None and (e.buttons() & Qt.LeftButton)
-                and (e.position().toPoint() - self._drag_start).manhattanLength()
-                >= QApplication.startDragDistance()):
-            self._drag_start = None
-            drag = QDrag(self)
-            mime = QMimeData()
-            mime.setData(_DRAG_MIME, self.entry["id"].encode("utf-8"))
-            drag.setMimeData(mime)
-            drag.setPixmap(self.grab())
-            drag.setHotSpot(e.position().toPoint())
-            drag.exec(Qt.MoveAction)
+        if self._dragging:
+            host = self.parentWidget()
+            if isinstance(host, _ReorderableListHost):
+                host.update_drag(e.globalPosition().toPoint())
+            e.accept()
             return
+        if (self._drag_start is not None and (e.buttons() & Qt.LeftButton)
+                and (e.position().toPoint() - self._drag_start).manhattanLength() >= 6):
+            grab_offset = self._drag_start
+            self._drag_start = None
+            host = self.parentWidget()
+            if isinstance(host, _ReorderableListHost) and host.begin_drag(
+                self, e.globalPosition().toPoint(), grab_offset
+            ):
+                self._dragging = True
+                e.accept()
+                return
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if self._dragging:
+            self._dragging = False
+            self._drag_start = None
+            host = self.parentWidget()
+            if isinstance(host, _ReorderableListHost):
+                host.end_drag()
+            e.accept()
+            return
         if e.button() == Qt.LeftButton and self._drag_start is not None:
             self._drag_start = None
             if self.rect().contains(e.position().toPoint()):
@@ -416,41 +454,263 @@ class EntryRow(QFrame):
 
 
 class _ReorderableListHost(QWidget):
-    """Scroll container supporting drag-and-drop reordering of EntryRows."""
-    reordered = Signal(str, str)  # src_id, dst_id
+    """Scroll container supporting live animated drag-and-drop reordering of EntryRows."""
+    reordered = Signal(str, bool, list)  # src_id, group_pinned, new_visible_group_ids
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setAcceptDrops(True)
+        self._scroll_area: QScrollArea | None = None
+        self._drag_row: EntryRow | None = None
+        self._drag_ghost: QLabel | None = None
+        self._placeholder: QFrame | None = None
+        self._drag_offset_y = 0
+        self._orig_layout_idx = -1
+        self._group_start = -1
+        self._group_end = -1
+        self._group_pinned = False
+        self._slot_tops: list[int] = []
+        self._slot_x = 0
+        self._slot_h = 0
+        self._last_global_pos: QPoint | None = None
+        self._row_anims: dict[QWidget, QPropertyAnimation] = {}
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setInterval(16)
+        self._scroll_timer.timeout.connect(self._auto_scroll_tick)
 
-    def dragEnterEvent(self, e):
-        if e.mimeData().hasFormat(_DRAG_MIME):
-            e.acceptProposedAction()
+    def set_scroll_area(self, scroll: QScrollArea):
+        self._scroll_area = scroll
 
-    def dragMoveEvent(self, e):
-        if e.mimeData().hasFormat(_DRAG_MIME):
-            e.acceptProposedAction()
+    def is_dragging(self) -> bool:
+        return self._drag_row is not None
 
-    def dropEvent(self, e):
-        if not e.mimeData().hasFormat(_DRAG_MIME):
+    def begin_drag(self, row: EntryRow, global_pos: QPoint, grab_offset: QPoint) -> bool:
+        lay = self.layout()
+        if lay is None or self._drag_row is not None:
+            return False
+
+        pinned = bool(row.entry.get("pinned"))
+        group_indices = []
+        orig_idx = -1
+        for i in range(lay.count()):
+            w = lay.itemAt(i).widget()
+            if isinstance(w, EntryRow) and bool(w.entry.get("pinned")) == pinned:
+                group_indices.append(i)
+                if w is row:
+                    orig_idx = i
+
+        if orig_idx < 0 or len(group_indices) < 2:
+            return False
+
+        lay.activate()
+        self._group_start = group_indices[0]
+        self._group_end = group_indices[-1]
+        self._group_pinned = pinned
+        self._orig_layout_idx = orig_idx
+        self._drag_row = row
+        self._drag_offset_y = grab_offset.y()
+        self._last_global_pos = global_pos
+        self._slot_tops = [
+            lay.itemAt(i).geometry().top()
+            for i in range(self._group_start, self._group_end + 1)
+        ]
+        self._slot_x = row.x()
+        self._slot_h = row.height()
+
+        pm = row.grab()
+        row_rect = row.geometry()
+
+        t = tokens()
+        accent_col = QColor(t["accent"])
+        placeholder_bg = (
+            f"rgba({accent_col.red()},{accent_col.green()},{accent_col.blue()},26)"
+        )
+        self._placeholder = QFrame(self)
+        self._placeholder.setFixedHeight(row.height())
+        self._placeholder.setStyleSheet(
+            f"QFrame {{ background:{placeholder_bg}; border:1.5px dashed {t['accent']};"
+            f" border-radius:8px; }}"
+        )
+
+        # Keep row visible to preserve Qt's implicit mouse grab, parked offscreen
+        lay.removeWidget(row)
+        row.move(-10000, -10000)
+        lay.insertWidget(orig_idx, self._placeholder)
+        lay.invalidate()
+        lay.activate()
+
+        self._drag_ghost = QLabel(self)
+        self._drag_ghost.setPixmap(pm)
+        self._drag_ghost.setFixedSize(row_rect.size())
+        self._drag_ghost.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._drag_ghost.setStyleSheet(
+            f"QLabel {{ border:1.5px solid {t['accent']}; border-radius:8px; }}"
+        )
+        shadow = QGraphicsDropShadowEffect(self._drag_ghost)
+        shadow.setBlurRadius(18)
+        shadow.setOffset(0, 4)
+        shadow.setColor(QColor(0, 0, 0, 110))
+        self._drag_ghost.setGraphicsEffect(shadow)
+        self._drag_ghost.move(row_rect.x(), row_rect.y())
+        self._drag_ghost.show()
+        self._drag_ghost.raise_()
+
+        self._scroll_timer.start()
+        self.update_drag(global_pos)
+        return True
+
+    def update_drag(self, global_pos: QPoint):
+        if self._drag_row is None or self._drag_ghost is None or self._placeholder is None:
             return
-        src_id = bytes(e.mimeData().data(_DRAG_MIME)).decode("utf-8", errors="ignore")
-        y = e.position().y()
-        rows = [self.layout().itemAt(i).widget()
-                for i in range(self.layout().count())]
-        rows = [w for w in rows if isinstance(w, EntryRow)]
-        if not rows:
+        lay = self.layout()
+        if lay is None or not self._slot_tops:
             return
-        target = rows[-1]
-        for r in rows:
-            cy = r.y() + r.height() / 2.0
-            if y < cy:
-                target = r
-                break
-        dst_id = target.entry["id"]
-        if src_id and dst_id and src_id != dst_id:
-            self.reordered.emit(src_id, dst_id)
-        e.acceptProposedAction()
+
+        self._last_global_pos = global_pos
+        local_pos = self.mapFromGlobal(global_pos)
+
+        min_y = self._slot_tops[0]
+        max_y = self._slot_tops[-1]
+        ghost_y = max(min_y, min(max_y, int(local_pos.y() - self._drag_offset_y)))
+
+        self._drag_ghost.move(self._slot_x, ghost_y)
+        self._drag_ghost.raise_()
+
+        cur_idx = lay.indexOf(self._placeholder)
+        if cur_idx < 0:
+            return
+
+        ghost_center_y = ghost_y + self._slot_h / 2.0
+        best_k = min(
+            range(len(self._slot_tops)),
+            key=lambda k: abs(ghost_center_y - (self._slot_tops[k] + self._slot_h / 2.0)),
+        )
+        target_idx = self._group_start + best_k
+
+        if target_idx == cur_idx:
+            return
+
+        # Snapshot current visual positions before relayout
+        old_positions: dict[QWidget, QPoint] = {}
+        for i in range(self._group_start, self._group_end + 1):
+            w = lay.itemAt(i).widget()
+            if isinstance(w, EntryRow):
+                old_positions[w] = w.pos()
+
+        lay.removeWidget(self._placeholder)
+        lay.insertWidget(target_idx, self._placeholder)
+        lay.invalidate()
+        lay.activate()
+
+        for i in range(self._group_start, self._group_end + 1):
+            w = lay.itemAt(i).widget()
+            if not isinstance(w, EntryRow):
+                continue
+            prev = self._row_anims.pop(w, None)
+            if prev is not None:
+                prev.stop()
+            old_pos = old_positions.get(w, w.pos())
+            new_pos = QPoint(self._slot_x, self._slot_tops[i - self._group_start])
+            if new_pos != old_pos:
+                w.move(old_pos)
+                anim = QPropertyAnimation(w, b"pos", self)
+                anim.setDuration(150)
+                anim.setEasingCurve(QEasingCurve.OutCubic)
+                anim.setStartValue(old_pos)
+                anim.setEndValue(new_pos)
+                anim.finished.connect(
+                    lambda w=w, a=anim: self._row_anims.pop(w, None)
+                    if self._row_anims.get(w) is a else None
+                )
+                self._row_anims[w] = anim
+                anim.start(QPropertyAnimation.DeleteWhenStopped)
+
+        self._drag_ghost.raise_()
+
+    def _auto_scroll_tick(self):
+        if (
+            self._drag_row is None
+            or self._scroll_area is None
+            or self._last_global_pos is None
+        ):
+            return
+        vp = self._scroll_area.viewport()
+        sb = self._scroll_area.verticalScrollBar()
+        if vp is None or sb is None:
+            return
+        y = vp.mapFromGlobal(self._last_global_pos).y()
+        h = vp.height()
+        margin = 36
+        delta = 0
+        if y < margin and sb.value() > sb.minimum():
+            delta = -max(2, int((margin - max(0, y)) / margin * 12))
+        elif y > h - margin and sb.value() < sb.maximum():
+            delta = max(2, int((min(h, y) - (h - margin)) / margin * 12))
+        if delta:
+            old_val = sb.value()
+            sb.setValue(old_val + delta)
+            if sb.value() != old_val:
+                self.update_drag(self._last_global_pos)
+
+    def _finish_drag(self, commit: bool):
+        self._scroll_timer.stop()
+        if self._drag_row is None:
+            return
+
+        lay = self.layout()
+        row = self._drag_row
+        orig_idx = self._orig_layout_idx
+        group_start = self._group_start
+        group_end = self._group_end
+        group_pinned = self._group_pinned
+
+        for w, anim in list(self._row_anims.items()):
+            anim.stop()
+        self._row_anims.clear()
+
+        final_idx = orig_idx
+        if lay is not None and self._placeholder is not None:
+            ph_idx = lay.indexOf(self._placeholder)
+            if commit and ph_idx >= 0:
+                final_idx = ph_idx
+            lay.removeWidget(self._placeholder)
+        if self._placeholder is not None:
+            self._placeholder.hide()
+            self._placeholder.deleteLater()
+            self._placeholder = None
+
+        if self._drag_ghost is not None:
+            self._drag_ghost.hide()
+            self._drag_ghost.deleteLater()
+            self._drag_ghost = None
+
+        if lay is not None:
+            lay.insertWidget(final_idx, row)
+            lay.invalidate()
+            lay.activate()
+        row.show()
+
+        self._drag_row = None
+        row._dragging = False
+        row._drag_start = None
+        self._orig_layout_idx = -1
+        self._group_start = -1
+        self._group_end = -1
+        self._slot_tops = []
+        self._last_global_pos = None
+
+        if commit and final_idx != orig_idx and lay is not None:
+            new_group_ids = []
+            for i in range(group_start, group_end + 1):
+                w = lay.itemAt(i).widget()
+                if isinstance(w, EntryRow):
+                    new_group_ids.append(w.entry["id"])
+            self.reordered.emit(row.entry["id"], group_pinned, new_group_ids)
+
+    def end_drag(self):
+        self._finish_drag(commit=True)
+
+    def cancel_drag(self):
+        self._finish_drag(commit=False)
 
 
 class SearchLineEdit(QLineEdit):
@@ -562,12 +822,18 @@ class SettingsDialog(QDialog):
     _LOCK_PRESETS = [30, 60, 300, 900, 0]
     _LOCK_LABELS = ["30s", "1m", "5m", "15m", "Never"]
 
-    def __init__(self, vault: Vault, parent=None):
+    def __init__(self, vault: Vault, parent=None, verify=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setMinimumSize(540, 400)
         apply_window_theme(self)
         self.vault = vault
+        self._verify = verify
+        self._busy = False
+        self._initial_auth = (
+            vault.settings.get("preferred_unlock", "hello")
+            if sys.platform == "win32" else "pin"
+        )
 
         t = tokens()
         lay = QVBoxLayout(self)
@@ -1056,6 +1322,28 @@ class SettingsDialog(QDialog):
         QMessageBox.information(self, "PIN", "PIN saved.")
 
     def _save(self):
+        if self._verify:
+            if self._busy:
+                return
+            self._busy = True
+            self.setEnabled(False)
+
+            def _reenable():
+                self._busy = False
+                self.setEnabled(True)
+
+            def _done():
+                _reenable()
+                self._do_save()
+
+            def _fail():
+                _reenable()
+
+            self._verify(self._initial_auth, "Save settings", _done, _fail, self)
+            return
+        self._do_save()
+
+    def _do_save(self):
         self.vault.settings["start_with_windows"] = self.sw_autostart.isChecked()
         if hasattr(self, "chips_hotkey"):
             self.vault.settings["global_hotkey"] = HOTKEY_PRESETS[self.chips_hotkey.currentIndex()]
@@ -1104,6 +1392,7 @@ class MainWindow(QMainWindow):
         self._kb_nav = False
         self._pin_dialogs = []
         self._filter = ""
+        self._ctrl_badges_visible = False
         self._search_action: QAction | None = None
         self.setWindowTitle(APP_NAME)
         self.resize(560, 640)
@@ -1139,12 +1428,23 @@ class MainWindow(QMainWindow):
             app.installEventFilter(self)
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.KeyPress and not self._locked and self.isActiveWindow():
+        if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+            if hasattr(self, "list_host") and self.list_host.is_dragging():
+                self.list_host.cancel_drag()
+                return True
+        if event.type() == QEvent.KeyPress and not self._locked and self.isVisible() and self.isActiveWindow():
             if QApplication.activeModalWidget() is None and QApplication.activeWindow() is self:
+                if event.key() == Qt.Key_Control:
+                    self._set_ctrl_badges_visible(True)
+                mod = event.modifiers()
+                if (mod & Qt.ControlModifier) and not (mod & (Qt.AltModifier | Qt.ShiftModifier | Qt.MetaModifier)):
+                    if Qt.Key_1 <= event.key() <= Qt.Key_9:
+                        if not event.isAutoRepeat():
+                            self._pin_by_index(event.key() - Qt.Key_1)
+                        return True
                 fw = QApplication.focusWidget()
                 if fw is not self.search_edit and not isinstance(fw, (QLineEdit, QTextEdit)):
                     text = event.text()
-                    mod = event.modifiers()
                     has_mod = bool(mod & (Qt.ControlModifier | Qt.AltModifier))
                     if not has_mod and text and text.isprintable():
                         if isinstance(fw, QPushButton) and event.key() == Qt.Key_Space:
@@ -1159,6 +1459,12 @@ class MainWindow(QMainWindow):
                         if cur:
                             self.search_edit.setText(cur[:-1])
                         return True
+        elif event.type() == QEvent.KeyRelease:
+            if self._ctrl_badges_visible and (
+                event.key() == Qt.Key_Control
+                or not (QApplication.keyboardModifiers() & Qt.ControlModifier)
+            ):
+                self._set_ctrl_badges_visible(False)
         return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event):
@@ -1338,7 +1644,8 @@ class MainWindow(QMainWindow):
         self.scroll.viewport().setAutoFillBackground(False)
         self.list_host = _ReorderableListHost()
         self.list_host.setAutoFillBackground(False)
-        self.list_host.reordered.connect(self._reorder_entry)
+        self.list_host.set_scroll_area(self.scroll)
+        self.list_host.reordered.connect(self._on_list_reordered)
         self.list_lay = QVBoxLayout(self.list_host)
         self.list_lay.setAlignment(Qt.AlignTop)
         self.list_lay.setSpacing(8)
@@ -1415,6 +1722,7 @@ class MainWindow(QMainWindow):
                     self._allow_focus_unlock = False
                     self._schedule_auto_trigger_unlock()
             else:
+                self._set_ctrl_badges_visible(False)
                 # Window lost focus to an external window
                 if self._locked and self._hello_op is None:
                     self._allow_focus_unlock = True
@@ -1433,6 +1741,9 @@ class MainWindow(QMainWindow):
             self._unlock_trigger_timer = None
 
     def hideEvent(self, event):
+        if hasattr(self, "list_host"):
+            self.list_host.cancel_drag()
+        self._set_ctrl_badges_visible(False)
         self._cancel_auto_trigger_unlock()
         self._cancel_hello()
         if self._locked:
@@ -1448,6 +1759,9 @@ class MainWindow(QMainWindow):
         self.hide()
 
     def lock(self, trigger_unlock: bool = False):
+        if hasattr(self, "list_host"):
+            self.list_host.cancel_drag()
+        self._set_ctrl_badges_visible(False)
         self._cancel_auto_trigger_unlock()
         self._cancel_hello()
         self._locked = True
@@ -1598,7 +1912,7 @@ class MainWindow(QMainWindow):
             self.search_edit.selectAll()
 
     # ---------------- Hello (async via IAsyncOperation + QTimer poll) ----------------
-    def _request_hello(self, message: str, on_success, on_failure=None):
+    def _request_hello(self, message: str, on_success, on_failure=None, hwnd: int | None = None):
         if self._hello_cb is not None:
             return  # a verification is already pending — ignore duplicate requests
         self._hello_cb = on_success
@@ -1621,7 +1935,8 @@ class MainWindow(QMainWindow):
             for d in list(self._pin_dialogs):
                 d.clear_topmost()
             log(f"hello: request_verification '{message}'")
-            hwnd = int(self.winId()) if (self.isVisible() and not self.isMinimized()) else 0
+            if hwnd is None:
+                hwnd = int(self.winId()) if (self.isVisible() and not self.isMinimized()) else 0
             # Pass HWND to link dialog as modal child of MainWindow with automatic foreground focus
             self._hello_op = hello.request_verification(message, hwnd=hwnd)
         except Exception:
@@ -1688,6 +2003,7 @@ class MainWindow(QMainWindow):
             self._select_row(0, highlight=True)
 
     def rebuild_list(self, select_id: str | None = None):
+        self.list_host.cancel_drag()
         while self.list_lay.count():
             w = self.list_lay.takeAt(0).widget()
             if w:
@@ -1728,6 +2044,24 @@ class MainWindow(QMainWindow):
             self._sel_idx = 0
             if self._kb_nav:
                 self._select_row(0, highlight=True)
+        self._apply_ctrl_badges()
+
+    def _set_ctrl_badges_visible(self, visible: bool):
+        if self._ctrl_badges_visible == visible:
+            return
+        self._ctrl_badges_visible = visible
+        self._apply_ctrl_badges()
+
+    def _apply_ctrl_badges(self):
+        for i, row in enumerate(self._row_list, start=1):
+            row.set_shortcut_index(i if (self._ctrl_badges_visible and i <= 9) else None)
+
+    def _pin_by_index(self, idx: int):
+        if self._locked or not (0 <= idx < len(self._row_list)):
+            return
+        self._set_ctrl_badges_visible(False)
+        eid = self._row_list[idx].entry["id"]
+        self._pin_entry(eid)
 
     def _rebuild_with_headers(self, disp, density_h):
         """Insert section headers for PINNED and ALL ACCOUNTS."""
@@ -1866,37 +2200,42 @@ class MainWindow(QMainWindow):
             self.vault.save()
             self.rebuild_list(select_id=eid)
 
-    def _reorder_entry(self, src_id: str, dst_id: str):
-        """Reorder src_id to dst_id position within the same pinned/unpinned group."""
-        src = self._find_entry(src_id)
-        dst = self._find_entry(dst_id)
-        if not src or not dst or src_id == dst_id:
+    def _on_list_reordered(self, src_id: str, group_pinned: bool, new_visible_group_ids: list):
+        """Apply drag-and-drop reorder in-place and defer disk encryption/write."""
+        if not new_visible_group_ids:
             return
-        src_pinned = bool(src.get("pinned"))
-        if src_pinned != bool(dst.get("pinned")):
+        group_indices = [
+            i for i, e in enumerate(self.vault.entries)
+            if bool(e.get("pinned")) == group_pinned
+        ]
+        visible_set = set(new_visible_group_ids)
+        target_slots = [i for i in group_indices if self.vault.entries[i]["id"] in visible_set]
+        if len(target_slots) != len(new_visible_group_ids):
             return
-        group = [x for x in self.vault.entries if bool(x.get("pinned")) == src_pinned]
-        ids = [x["id"] for x in group]
-        if src_id not in ids or dst_id not in ids:
-            return
-        ids.remove(src_id)
-        ids.insert(ids.index(dst_id), src_id)
-        if src_pinned:
-            ordered = ids + [x["id"] for x in self.vault.entries if not x.get("pinned")]
-        else:
-            ordered = [x["id"] for x in self.vault.entries if x.get("pinned")] + ids
-        by_id = {x["id"]: x for x in self.vault.entries}
-        self.vault.entries = [by_id[k] for k in ordered]
-        self.vault.save()
-        self.rebuild_list(select_id=src_id)
+        by_id = {self.vault.entries[i]["id"]: self.vault.entries[i] for i in target_slots}
+        for slot, eid in zip(target_slots, new_visible_group_ids):
+            self.vault.entries[slot] = by_id[eid]
+
+        # Sync _row_list in-place from layout without recreating row widgets
+        self._row_list = [
+            self.list_lay.itemAt(i).widget()
+            for i in range(self.list_lay.count())
+            if isinstance(self.list_lay.itemAt(i).widget(), EntryRow)
+        ]
+        if src_id in self._rows and self._rows[src_id] in self._row_list:
+            self._sel_idx = self._row_list.index(self._rows[src_id])
+        self._apply_ctrl_badges()
+        self.vault.save_entries_async()
 
     def _pin_entry(self, eid):
         entry = self._find_entry(eid)
         if not entry:
             return
+        self._set_ctrl_badges_visible(False)
         for d in self._pin_dialogs:
             if d.entry.get("id") == eid:
                 d.show()
+                self.hide()
                 d.raise_()
                 d.activateWindow()
                 d._assert_topmost()
@@ -1913,8 +2252,10 @@ class MainWindow(QMainWindow):
         dlg.finished.connect(lambda *_: self._pin_dialogs.remove(dlg)
                              if dlg in self._pin_dialogs else None)
         dlg.show()
+        self.hide()
         dlg.raise_()
         dlg.activateWindow()
+        dlg._assert_topmost()
 
     def _close_pin_dialogs(self):
         for d in list(self._pin_dialogs):
@@ -1961,6 +2302,32 @@ class MainWindow(QMainWindow):
         cb = QApplication.clipboard()
         if cb.text() == code:
             cb.clear()
+
+    def _verify_with_auth_mode(self, auth_mode: str, message: str, on_success, on_failure=None, parent_widget=None):
+        host = parent_widget or self
+
+        def _prompt_pin():
+            if not self.vault.has_pin():
+                on_success()
+                return
+            pin, ok = QInputDialog.getText(
+                host, "Authenticate", f"{message} — enter PIN:",
+                QLineEdit.Password)
+            if ok and self.vault.verify_pin(pin):
+                on_success()
+                return
+            if ok:
+                QMessageBox.warning(host, "Authenticate", "Wrong PIN.")
+            self._toast("Authentication failed or cancelled.")
+            if on_failure:
+                on_failure()
+
+        if auth_mode == "pin" or sys.platform != "win32" or hello.hello_availability() != "available":
+            _prompt_pin()
+            return
+
+        hwnd = int(parent_widget.winId()) if (parent_widget is not None and parent_widget.isVisible()) else None
+        self._request_hello(message, on_success, _prompt_pin, hwnd=hwnd)
 
     def _verify_sensitive(self, message: str, on_success, on_failure=None):
         """Hello-gated sensitive action (edit save/delete) with PIN fallback."""
@@ -2077,9 +2444,10 @@ class MainWindow(QMainWindow):
             self.rebuild_list()
 
     def open_settings(self):
-        dlg = SettingsDialog(self.vault, self)
-        dlg.exec()
-        self.apply_appearance()
+        dlg = SettingsDialog(self.vault, self, verify=self._verify_with_auth_mode)
+        if dlg.exec() == QDialog.Accepted:
+            self.apply_appearance()
+            self._reset_idle()
 
     def show_about(self):
         AboutDialog(self).exec()
